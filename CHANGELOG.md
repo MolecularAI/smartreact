@@ -7,6 +7,14 @@ This follows the guideline on [keep a changelog](https://keepachangelog.com/en/1
 ### Added
 
 - `sort_reactants` argument (default `True`) on `ReactionEnumerator.enumerate_pair`, `products_for_pair`, `enumerate_pairs` and `enumerate_pairs_lazy`. With `sort_reactants=False`, `reactant_a` and `reactant_b` of each result keep the order of the input pair, so a caller can supply reactants in a deterministic order. The default behaviour is unchanged.
+- CI test matrix running the test suite with pip on Python 3.10, 3.11, 3.12, 3.13 and 3.14. Python 3.14 is the first release whose Linux default start method is `forkserver`
+
+### Fixed
+
+- Parallel enumeration (`parallel=True`) under the `spawn` and `forkserver` start methods, the default on macOS, Windows and Python 3.14+ on Linux. A script without an `if __name__ == "__main__":` guard used to hang forever (`spawn`) or die with a bare `BrokenPipeError` (`forkserver`). It now fails fast with a `RuntimeError` that names the missing guard
+- Worker pools are now created with only the reaction list. Each worker rebuilds the templates and key-pair index itself (about 0.1 s) instead of receiving about 4.9 MB of pickled templates. That payload was also why the parent blocked forever under `spawn` when a worker died during startup. With `fork`, or when `ReactionEnumerator.templates` is replaced after construction, the templates are still passed directly
+- A worker pool that breaks (`BrokenExecutor`) is now shut down before it is discarded, so its processes and semaphores are no longer leaked
+- The README batch and streaming examples now use an `if __name__ == "__main__":` guard and a `with ReactionEnumerator(...)` block, and the README explains when the guard is needed
 
 ## [2.0.1] 2026-09-23
 

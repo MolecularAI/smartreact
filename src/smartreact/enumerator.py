@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import multiprocessing
 import os
 from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import BrokenExecutor, ProcessPoolExecutor
@@ -12,7 +13,7 @@ from rdkit import Chem, RDLogger
 from rdkit.Chem import AllChem
 
 from .cleaning import clean_smiles as _clean_smiles
-from .keygen import KeyGenerator
+from .keygen import KeyGenerator, _new_process_pool
 from .keys import build_template_index, candidate_templates, extract_key_strings
 from .templates import load_templates
 from .types import ReactionResult, ReactionTemplate
@@ -78,9 +79,22 @@ def _worker_init(
     templates: list[ReactionTemplate] | None = None,
     template_index: dict[tuple[str, str], list[int]] | None = None,
     log_file: str | None = None,
+    reaction_list: Literal["all"] | tuple[str, ...] | None = None,
 ) -> None:
-    """Configure templates, the key-pair template index, and logging in worker processes."""
+    """Configure templates, the key-pair template index, and logging in worker processes.
+
+    Pass either ``templates`` (shipped to the worker as-is) or ``reaction_list``,
+    in which case the worker loads the bundled templates and builds the index
+    itself.  Rebuilding takes ~0.1 s, whereas the full template set pickles to
+    several MB per worker under ``spawn``/``forkserver``.  A payload that large
+    also makes CPython block the parent forever if a worker dies during startup
+    (e.g. a script without an ``if __name__ == "__main__":`` guard).
+    """
     global _WORKER_TEMPLATES, _WORKER_TEMPLATE_INDEX
+    if templates is None and reaction_list is not None:
+        templates = load_templates(reaction_list=reaction_list)
+        if template_index is None:
+            template_index = build_template_index(templates)
     if templates is not None:
         _WORKER_TEMPLATES = templates
     if template_index is not None:
@@ -221,19 +235,34 @@ class ReactionEnumerator:
             self.n_cores = max(1, int(n_cores))
 
         self.keygen = KeyGenerator(n_cores=self.n_cores)
-        self.templates: list[ReactionTemplate] = load_templates(reaction_list=reaction_list)
+        self._reaction_list: Literal["all"] | tuple[str, ...]
+        if isinstance(reaction_list, str):
+            # Raises ValueError unless reaction_list == "all".
+            self.templates: list[ReactionTemplate] = load_templates(reaction_list=reaction_list)
+            self._reaction_list = "all"
+        else:
+            # Materialise once: it is consumed here and replayed in each worker.
+            self._reaction_list = tuple(reaction_list)
+            self.templates = load_templates(reaction_list=self._reaction_list)
+        self._bundled_templates = self.templates
         self.template_index = build_template_index(self.templates)
         self.log_file = log_file
         self._pool: ProcessPoolExecutor | None = None
 
     def _get_pool(self) -> ProcessPoolExecutor:
         if self._pool is None:
-            self._pool = ProcessPoolExecutor(
-                max_workers=self.n_cores,
-                initializer=partial(
+            forking = multiprocessing.get_start_method() == "fork"
+            if self.templates is self._bundled_templates and not forking:
+                # spawn/forkserver pickle the initializer for every worker: send
+                # the (tiny) reaction list and let workers rebuild the templates.
+                initializer = partial(_worker_init, None, None, self.log_file, self._reaction_list)
+            else:
+                # fork inherits the parent's memory, so nothing is pickled; also
+                # used when ``self.templates`` was replaced after construction.
+                initializer = partial(
                     _worker_init, self.templates, self.template_index, self.log_file
-                ),
-            )
+                )
+            self._pool = _new_process_pool(self.n_cores, initializer=initializer)
         return self._pool
 
     def close(self) -> None:
@@ -410,7 +439,7 @@ class ReactionEnumerator:
         if clean_smiles:
             unique_dirty = list({s for pair in pair_list for s in pair})
             if parallel and self.n_cores > 1:
-                with ProcessPoolExecutor(max_workers=self.n_cores) as ex:
+                with _new_process_pool(self.n_cores) as ex:
                     clean_results: dict[str, str | None] = dict(
                         zip(unique_dirty, ex.map(_clean_smiles, unique_dirty), strict=True)
                     )
@@ -488,7 +517,9 @@ class ReactionEnumerator:
         except BrokenExecutor:
             # A worker crashed (e.g. OOM inside RDKit). Clear the broken pool so
             # the next call automatically spawns a fresh one, then re-raise.
-            self._pool = None
+            pool, self._pool = self._pool, None
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
             raise
         finally:
             # Cancel any futures not yet consumed (e.g. generator abandoned early).
