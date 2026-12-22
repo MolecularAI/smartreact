@@ -70,24 +70,32 @@ results = enumerator.enumerate_pair("c1ccc(B(O)O)cc1", "c1ccc(Br)cc1", sort_reac
 ```python
 from smartreact import ReactionEnumerator
 
-enumerator = ReactionEnumerator(n_cores=8)
-
 pairs = [
     ("c1ccc(Br)cc1", "c1ccc(B(O)O)cc1"),
     ("c1ccc(I)cc1", "CCN"),
     ("CC(=O)O", "CCNC"),
 ]
 
-# Returns a list — all results held in memory at once
-results = enumerator.enumerate_pairs(pairs, parallel=True)
+if __name__ == "__main__":
+    # The context manager shuts the worker pools down on exit
+    with ReactionEnumerator(n_cores=8) as enumerator:
+        # Returns a list — all results held in memory at once
+        results = enumerator.enumerate_pairs(pairs, parallel=True)
 
-# Pass clean_smiles=True to standardize SMILES before enumeration if desired
-results = enumerator.enumerate_pairs(pairs, parallel=True, clean_smiles=True)
+        # Pass clean_smiles=True to standardize SMILES before enumeration if desired
+        results = enumerator.enumerate_pairs(pairs, parallel=True, clean_smiles=True)
 
-for result in results:
-    products_str = ", ".join(result.products)
-    print(f"{result.reaction_name}: {result.reactant_a} + {result.reactant_b} -> {products_str}")
+    for result in results:
+        products_str = ", ".join(result.products)
+        print(f"{result.reaction_name}: {result.reactant_a} + {result.reactant_b} -> {products_str}")
 ```
+
+> **Note on multiprocessing.** `parallel=True` (and `KeyGenerator(n_cores>1)`) uses
+> worker processes. With the `spawn` or `forkserver` start method — the default on
+> macOS, Windows and Python 3.14+ on Linux — every worker re-imports your script, so
+> scripts must keep the parallel calls under `if __name__ == "__main__":`. Without the
+> guard, smartreact raises a `RuntimeError` in the workers (surfacing as
+> `BrokenProcessPool`). Interactive sessions (Jupyter, Databricks notebooks) need no guard.
 
 #### Large-Scale / Memory-Efficient Processing
 
@@ -99,18 +107,18 @@ total input.
 ```python
 from smartreact import ReactionEnumerator
 
-enumerator = ReactionEnumerator(n_cores=8)
-
 # pairs can be a generator — it is never fully materialised
 def pair_generator():
     ...
 
-for result in enumerator.enumerate_pairs_lazy(pair_generator(), parallel=True):
-    print(result.reaction_name, result.products)
+if __name__ == "__main__":
+    with ReactionEnumerator(n_cores=8) as enumerator:
+        for result in enumerator.enumerate_pairs_lazy(pair_generator(), parallel=True):
+            print(result.reaction_name, result.products)
 
-# Tune chunk_size to trade memory for fewer key-classification calls
-for result in enumerator.enumerate_pairs_lazy(pairs, parallel=True, chunk_size=10_000):
-    ...
+        # Tune chunk_size to trade memory for fewer key-classification calls
+        for result in enumerator.enumerate_pairs_lazy(pairs, parallel=True, chunk_size=10_000):
+            ...
 ```
 
 #### Key Classification

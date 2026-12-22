@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import multiprocessing
 import os
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from concurrent.futures import BrokenExecutor, ProcessPoolExecutor, as_completed
 from importlib.resources import files
 
@@ -39,6 +40,29 @@ def load_rules() -> list[Rule]:
         rules.append(Rule(cat, subcat, subsubcat, qmol))
 
     return rules
+
+
+def _new_process_pool(
+    max_workers: int, initializer: Callable[[], object] | None = None
+) -> ProcessPoolExecutor:
+    """Create a ``ProcessPoolExecutor``, failing fast inside a bootstrapping worker.
+
+    With the ``spawn``/``forkserver`` start methods (the default on macOS,
+    Windows and Python >= 3.14), each worker re-imports the main module.  If
+    that module starts a pool at import time (no ``if __name__ == "__main__":``
+    guard), the worker would create its own executor before CPython rejects the
+    nested process start; the executor's manager thread then keeps the worker
+    alive and the parent waits forever.  Raising here, before any executor is
+    created, lets the worker exit so the parent gets a ``BrokenProcessPool``.
+    """
+    if getattr(multiprocessing.current_process(), "_inheriting", False):
+        raise RuntimeError(
+            "smartreact attempted to start worker processes while a worker was "
+            "still importing the main module. With the 'spawn' or 'forkserver' "
+            "start method, protect the entry point of scripts that use "
+            'parallel processing with `if __name__ == "__main__":`.'
+        )
+    return ProcessPoolExecutor(max_workers=max_workers, initializer=initializer)
 
 
 _WORKER_RULES_CACHE: list[Rule] | None = None
@@ -106,7 +130,7 @@ class KeyGenerator:
 
     def _get_pool(self) -> ProcessPoolExecutor:
         if self._pool is None:
-            self._pool = ProcessPoolExecutor(max_workers=self.n_cores)
+            self._pool = _new_process_pool(self.n_cores)
         return self._pool
 
     def close(self) -> None:
@@ -181,9 +205,11 @@ class KeyGenerator:
                 except Exception:
                     results_dict[idx] = KeysResult(smiles=s, matches=[])
         except BrokenExecutor:
-            # A worker crashed. Clear the broken pool so the next call spawns a
-            # fresh one, then re-raise.
-            self._pool = None
+            # A worker crashed. Release and clear the broken pool so the next
+            # call spawns a fresh one, then re-raise.
+            pool, self._pool = self._pool, None
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
             raise
 
         return [results_dict[i] for i in range(len(smiles))]
